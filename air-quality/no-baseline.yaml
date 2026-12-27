@@ -2,18 +2,42 @@ esphome:
   name: air-quality-${devicename}
   friendly_name: ${display_devicename} Air Quality
   on_boot:
-  - light.turn_on: 
-      id: ${devicename}_neopixel
-      brightness: 25%
-      color_mode: RGB_WHITE
+  - script.execute:
+      id: ${devicename}_status_flash
       red: 0.0
       green: 0.0
       blue: 0.0
       white: 1.0
-      flash_length : 1s
       
 esp8266:
   board: d1_mini
+
+wifi:
+  on_connect:
+    - script.execute:
+        id: ${devicename}_status_flash
+        red: 0.0
+        green: 0.0
+        blue: 1.0
+        white: 0.0
+  on_disconnect:
+    - script.execute: ${devicename}_status_error
+
+api:
+  on_client_connected:
+    - script.execute:
+        id: ${devicename}_status_flash
+        red: 0.0
+        green: 1.0
+        blue: 1.0
+        white: 0.0
+  on_client_disconnected:
+    - if:
+        condition:
+          not:
+            api.connected:
+        then:
+          - script.execute: ${devicename}_status_error
 
 i2c:
   sda: GPIO4
@@ -36,8 +60,201 @@ light:
     num_leds: 1
     name: "NeoPixel"
 
+# White: boot, blue: Wi-Fi, cyan: API, green: sensors healthy, red: error.
+script:
+  - id: ${devicename}_status_flash
+    mode: queued
+    max_runs: 10
+    parameters:
+      red: float
+      green: float
+      blue: float
+      white: float
+    then:
+      - light.turn_on:
+          id: ${devicename}_neopixel
+          brightness: 25%
+          color_mode: RGB_WHITE
+          red: !lambda 'return red;'
+          green: !lambda 'return green;'
+          blue: !lambda 'return blue;'
+          white: !lambda 'return white;'
+          flash_length: 1s
+      - delay: 1100ms
+  - id: ${devicename}_status_error
+    then:
+      - script.execute:
+          id: ${devicename}_status_flash
+          red: 1.0
+          green: 0.0
+          blue: 0.0
+          white: 0.0
+
+globals:
+  # A bit is set once each sensor has a finite reading.
+  - id: ${devicename}_sensor_readings
+    type: uint8_t
+    initial_value: '0'
+  # 0: waiting, 1: healthy, 2: unhealthy.
+  - id: ${devicename}_sensor_health
+    type: uint8_t
+    initial_value: '0'
+  - id: ${devicename}_sgp30_last_reading
+    type: uint32_t
+    initial_value: '0'
+  - id: ${devicename}_scd30_last_reading
+    type: uint32_t
+    initial_value: '0'
+  - id: ${devicename}_bmp280_last_reading
+    type: uint32_t
+    initial_value: '0'
+  - id: ${devicename}_pmsx003_last_reading
+    type: uint32_t
+    initial_value: '0'
+  # Calibration uses the normal 15-second measurement interval:
+  # 0: Idle. Pressing the button with a known reference starts calibration.
+  # 1: Wait for a valid measurement; its arrival starts the stabilization timer.
+  # 2: Wait at least 6 minutes with valid measurements. An invalid measurement or
+  #    a gap over 25 seconds restarts phase 1. Then send the current reference
+  #    and return to idle, reporting whether the command failed.
+  # During phases 1 and 2, a 30-second measurement timeout aborts calibration.
+  # The user must ensure ambient CO2 is stable; sample continuity does not check it.
+  - id: ${devicename}_calibration_phase
+    type: uint8_t
+    initial_value: '0'
+  - id: ${devicename}_calibration_reference_set
+    type: bool
+    initial_value: 'false'
+  - id: ${devicename}_calibration_started
+    type: uint32_t
+    initial_value: '0'
+  - id: ${devicename}_calibration_last_sample
+    type: uint32_t
+    initial_value: '0'
+  - id: ${devicename}_last_pressure_mbar
+    type: uint16_t
+    initial_value: '0'
+
+number:
+  - platform: template
+    id: ${devicename}_co2_reference
+    name: "CO2 Calibration Reference"
+    entity_category: config
+    unit_of_measurement: ppm
+    min_value: 400
+    max_value: 2000
+    step: 1
+    initial_value: 400
+    optimistic: true
+    set_action:
+      - globals.set:
+          id: ${devicename}_calibration_reference_set
+          value: 'true'
+
+text_sensor:
+  - platform: template
+    id: ${devicename}_calibration_status
+    name: "CO2 Calibration Status"
+    entity_category: diagnostic
+
+button:
+  - platform: template
+    name: "Calibrate CO2"
+    entity_category: config
+    on_press:
+      - choose:
+          - if:
+              lambda: 'return id(${devicename}_calibration_phase) != 0;'
+            then:
+              - lambda: 'ESP_LOGW("scd30_calibration", "Calibration is already in progress");'
+          - if:
+              lambda: |-
+                return !id(${devicename}_calibration_reference_set) ||
+                    !(id(${devicename}_co2_reference).state >= 400 && id(${devicename}_co2_reference).state <= 2000);
+            then:
+              - text_sensor.template.publish:
+                  id: ${devicename}_calibration_status
+                  state: "Set a known CO2 reference first"
+              - lambda: 'ESP_LOGW("scd30_calibration", "Set a known CO2 reference between 400 and 2000 ppm first");'
+              - script.execute: ${devicename}_status_error
+          - else:
+              - globals.set:
+                  id: ${devicename}_calibration_last_sample
+                  value: !lambda 'return millis();'
+              - globals.set:
+                  id: ${devicename}_calibration_phase
+                  value: '1'
+              - text_sensor.template.publish:
+                  id: ${devicename}_calibration_status
+                  state: "Waiting for SCD30 measurement"
+              - lambda: 'ESP_LOGI("scd30_calibration", "Calibration requested at %.0f ppm", id(${devicename}_co2_reference).state);'
+
+interval:
+  # Allow for startup and the 30-second particulate sensor update interval.
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              const uint32_t now = millis();
+              return id(${devicename}_sensor_readings) == 0x0F &&
+                  now - id(${devicename}_sgp30_last_reading) <= 120000 &&
+                  now - id(${devicename}_scd30_last_reading) <= 120000 &&
+                  now - id(${devicename}_bmp280_last_reading) <= 120000 &&
+                  now - id(${devicename}_pmsx003_last_reading) <= 120000;
+          then:
+            - if:
+                condition:
+                  lambda: 'return id(${devicename}_sensor_health) != 1;'
+                then:
+                  - globals.set:
+                      id: ${devicename}_sensor_health
+                      value: '1'
+                  - script.execute:
+                      id: ${devicename}_status_flash
+                      red: 0.0
+                      green: 1.0
+                      blue: 0.0
+                      white: 0.0
+                  - lambda: 'ESP_LOGI("sensor_health", "All sensors are reporting");'
+          else:
+            - lambda: |-
+                const uint32_t now = millis();
+                if (now - id(${devicename}_sgp30_last_reading) > 120000) id(${devicename}_sensor_readings) &= ~0x01;
+                if (now - id(${devicename}_scd30_last_reading) > 120000) id(${devicename}_sensor_readings) &= ~0x02;
+                if (now - id(${devicename}_bmp280_last_reading) > 120000) id(${devicename}_sensor_readings) &= ~0x04;
+                if (now - id(${devicename}_pmsx003_last_reading) > 120000) id(${devicename}_sensor_readings) &= ~0x08;
+            - if:
+                condition:
+                  lambda: |-
+                    return id(${devicename}_sensor_health) != 2 &&
+                        (millis() >= 120000 || id(${devicename}_sensor_health) == 1);
+                then:
+                  - globals.set:
+                      id: ${devicename}_sensor_health
+                      value: '2'
+                  - script.execute: ${devicename}_status_error
+                  - lambda: 'ESP_LOGW("sensor_health", "Sensor readings unavailable or stale (mask=0x%02X)", id(${devicename}_sensor_readings));'
+  - interval: 10s
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(${devicename}_calibration_phase) != 0 &&
+                  millis() - id(${devicename}_calibration_last_sample) > 30000;
+          then:
+            - globals.set:
+                id: ${devicename}_calibration_phase
+                value: '0'
+            - text_sensor.template.publish:
+                id: ${devicename}_calibration_status
+                state: "Calibration failed: no SCD30 measurements"
+            - lambda: 'ESP_LOGE("scd30_calibration", "SCD30 measurements timed out");'
+            - script.execute: ${devicename}_status_error
+
 sensor:
   - platform: sgp30
+    id: ${devicename}_sgp30
     eco2:
       name: "eCO2"
       disabled_by_default: true
@@ -49,6 +266,14 @@ sensor:
     tvoc:
       name: "TVOC"
       accuracy_decimals: 1
+      on_raw_value:
+        - lambda: |-
+            if (std::isfinite(x)) {
+              id(${devicename}_sensor_readings) |= 0x01;
+              id(${devicename}_sgp30_last_reading) = millis();
+            } else {
+              id(${devicename}_sensor_readings) &= ~0x01;
+            }
       filters:
         - sliding_window_moving_average:
             window_size: 15
@@ -64,9 +289,129 @@ sensor:
     address: 0x58
     update_interval: 1s
   - platform: scd30
+    id: ${devicename}_scd30
     co2:
       name: "CO2"
       accuracy_decimals: 0
+      on_raw_value:
+        - lambda: |-
+            if (std::isfinite(x)) {
+              id(${devicename}_sensor_readings) |= 0x02;
+              id(${devicename}_scd30_last_reading) = millis();
+            } else {
+              id(${devicename}_sensor_readings) &= ~0x02;
+            }
+      on_value:
+        then:
+          # Send SCD30 commands only after its measurement has been read.
+          - choose:
+              - if:
+                  lambda: 'return id(${devicename}_calibration_phase) == 1;'
+                then:
+                  - if:
+                      condition:
+                        lambda: 'return std::isfinite(x);'
+                      then:
+                        - globals.set:
+                            id: ${devicename}_calibration_started
+                            value: !lambda 'return millis();'
+                        - globals.set:
+                            id: ${devicename}_calibration_last_sample
+                            value: !lambda 'return millis();'
+                        - globals.set:
+                            id: ${devicename}_calibration_phase
+                            value: '2'
+                        - text_sensor.template.publish:
+                            id: ${devicename}_calibration_status
+                            state: "Stabilizing for at least 6 minutes"
+              - if:
+                  lambda: 'return id(${devicename}_calibration_phase) == 2;'
+                then:
+                  - if:
+                      condition:
+                        lambda: |-
+                          return !std::isfinite(x) ||
+                              millis() - id(${devicename}_calibration_last_sample) > 25000;
+                      then:
+                        - globals.set:
+                            id: ${devicename}_calibration_phase
+                            value: '1'
+                        - globals.set:
+                            id: ${devicename}_calibration_last_sample
+                            value: !lambda 'return millis();'
+                        - text_sensor.template.publish:
+                            id: ${devicename}_calibration_status
+                            state: "Measurement interrupted; restarting wait"
+                        - lambda: 'ESP_LOGW("scd30_calibration", "Measurement interrupted; restarting stabilization");'
+                      else:
+                        - globals.set:
+                            id: ${devicename}_calibration_last_sample
+                            value: !lambda 'return millis();'
+                        - if:
+                            condition:
+                              lambda: 'return millis() - id(${devicename}_calibration_started) >= 360000;'
+                            then:
+                              - if:
+                                  condition:
+                                    lambda: |-
+                                      return id(${devicename}_co2_reference).state >= 400 &&
+                                          id(${devicename}_co2_reference).state <= 2000;
+                                  then:
+                                    - scd30.force_recalibration_with_reference:
+                                        id: ${devicename}_scd30
+                                        value: !lambda 'return lroundf(id(${devicename}_co2_reference).state);'
+                                    # The native action reports a failed write through the SCD30 warning flag.
+                                    - if:
+                                        condition:
+                                          lambda: 'return id(${devicename}_scd30).status_has_warning();'
+                                        then:
+                                          - globals.set:
+                                              id: ${devicename}_calibration_phase
+                                              value: '0'
+                                          - text_sensor.template.publish:
+                                              id: ${devicename}_calibration_status
+                                              state: "Calibration failed"
+                                          - script.execute: ${devicename}_status_error
+                                        else:
+                                          - globals.set:
+                                              id: ${devicename}_calibration_phase
+                                              value: '0'
+                                          - text_sensor.template.publish:
+                                              id: ${devicename}_calibration_status
+                                              state: "Calibration complete"
+                                  else:
+                                    - globals.set:
+                                        id: ${devicename}_calibration_phase
+                                        value: '0'
+                                    - text_sensor.template.publish:
+                                        id: ${devicename}_calibration_status
+                                        state: "Invalid CO2 reference"
+                                    - lambda: 'ESP_LOGE("scd30_calibration", "Invalid CO2 reference at calibration time");'
+                                    - script.execute: ${devicename}_status_error
+              - else:
+                  - if:
+                      condition:
+                        lambda: |-
+                          return !(id(${devicename}_pressure).state >= 700.0f &&
+                                   id(${devicename}_pressure).state <= 1400.0f);
+                      then:
+                        - lambda: 'ESP_LOGW("scd30_pressure", "BMP280 pressure unavailable or outside SCD30 range: %.1f hPa", id(${devicename}_pressure).state);'
+                      else:
+                        - if:
+                            condition:
+                              lambda: 'return lroundf(id(${devicename}_pressure).state) != id(${devicename}_last_pressure_mbar);'
+                            then:
+                              - if:
+                                  condition:
+                                    lambda: |-
+                                      return id(${devicename}_scd30).write_command(
+                                          uint16_t(0x0010), static_cast<uint16_t>(lroundf(id(${devicename}_pressure).state)));
+                                  then:
+                                    - globals.set:
+                                        id: ${devicename}_last_pressure_mbar
+                                        value: !lambda 'return static_cast<uint16_t>(lroundf(id(${devicename}_pressure).state));'
+                                  else:
+                                    - lambda: 'ESP_LOGW("scd30_pressure", "Failed to update SCD30 pressure compensation");'
     temperature:
       name: "Temperature"
       accuracy_decimals: 1
@@ -75,8 +420,8 @@ sensor:
       name: "Humidity"
       id: ${devicename}_humidity
       accuracy_decimals: 1
-    #temperature_offset: 1.5 °C
-    #ambient_pressure_compensation: !lambda "id(${devicename}_pressure)" # TODO figure out
+    temperature_offset: 1 °C
+    automatic_self_calibration: false
     address: 0x61
     update_interval: 15s
   - platform: bmp280_i2c
@@ -87,6 +432,14 @@ sensor:
     pressure:
       name: "Pressure"
       id: ${devicename}_pressure
+      on_raw_value:
+        - lambda: |-
+            if (std::isfinite(x)) {
+              id(${devicename}_sensor_readings) |= 0x04;
+              id(${devicename}_bmp280_last_reading) = millis();
+            } else {
+              id(${devicename}_sensor_readings) &= ~0x04;
+            }
     address: 0x76
     update_interval: 15s
   - platform: pmsx003
@@ -95,6 +448,14 @@ sensor:
       name: "Particulate Matter <1.0µm Concentration"
     pm_2_5:
       name: "Particulate Matter <2.5µm Concentration"
+      on_raw_value:
+        - lambda: |-
+            if (std::isfinite(x)) {
+              id(${devicename}_sensor_readings) |= 0x08;
+              id(${devicename}_pmsx003_last_reading) = millis();
+            } else {
+              id(${devicename}_sensor_readings) &= ~0x08;
+            }
     pm_10_0:
       name: "Particulate Matter <10.0µm Concentration"
     update_interval: 30s
